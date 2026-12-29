@@ -166,3 +166,15 @@ may both have `T-001` without being collapsed. Rows expose no filesystem paths, 
 ids, evidence strings, transcript text, prompts, or responses. Additive token, counter, and time
 fields reconcile exactly to `report.totals`; `thinking` is reported but excluded from `total`
 because it is already a subset of output.
+
+
+### Browser-safe plan calculations
+
+Companion browser UIs may import the pure, dependency-free helpers from
+`@mychiefmind/ai-maestro/plan-core`. The public surface comprises
+`PLAN_SECTIONS`, `TRACEABLE_PREFIXES`, `normalisePlan`, `planCompleteness`,
+`planCoverage`, `planItems`, `initiativeProgress`, and
+`projectWideProgress`. These calculations share the core implementation
+and do not read or write files. Server-side plan I/O and mutations remain
+in `@mychiefmind/ai-maestro/plan`; consumers must not import private
+`scripts/*` paths.

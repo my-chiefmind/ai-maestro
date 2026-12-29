@@ -72,6 +72,7 @@ import { boardVersion, snapshotVersion, withBoardLock } from "./board-io.mjs";
 import { applyLocalStatus } from "./local-status.mjs";
 import { claimTicket } from "./board-api.mjs";
 import { reviewVerdict } from "./review-verdict.mjs";
+import { forgeRunner, land } from "./land-core.mjs";
 import { readPlanForBoard } from "./plan-io.mjs";
 import { planIsGating, scopeVerdict } from "./plan-core.mjs";
 
@@ -172,6 +173,10 @@ const timeoutSeconds = Number(flag("timeout", "1800"));
 if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) die("--timeout must be a positive number of seconds.");
 const timeoutMs = timeoutSeconds * 1000;
 const reviewerGhToken = process.env.MAESTRO_REVIEWER_GH_TOKEN || null;
+// The reviewer's credential must reach the reviewer stage only. Every other child (the dev
+// agent, the test command, the dependency install and its lifecycle scripts) inherits
+// process.env, so take it out of there; the reviewer stage gets it back explicitly as GH_TOKEN.
+delete process.env.MAESTRO_REVIEWER_GH_TOKEN;
 
 if (!existsSync(dataPath)) die(`Board file not found: ${dataPath}. Pass --board <path>.`);
 const snapshot = (() => { try { return withBoardLock(dirname(dataPath), () => {
@@ -281,26 +286,10 @@ function ensureBinary(cmd) {
 }
 // The configured push remote defines both forge repository and host. Never let GH_HOST
 // or gh's default repository redirect identity checks to a same-named repository elsewhere.
-let forgeCache;
-function forgeTarget() {
-  if (forgeCache) return forgeCache;
-  const remote = git(repoDir, ['config', '--get', 'remote.origin.url']);
-  if (remote.status !== 0 || !remote.stdout.trim()) throw new Error('origin remote identity unavailable');
-  const info = spawnSync('gh', ['repo', 'view', remote.stdout.trim(), '--json', 'nameWithOwner,url'], { cwd: repoDir, encoding: 'utf8' });
-  if (info.status !== 0) throw new Error('origin repository lookup failed');
-  const value = JSON.parse(info.stdout);
-  const url = new URL(value.url);
-  if (!/^[^/]+\/[^/]+$/.test(value.nameWithOwner) || url.protocol !== 'https:' || url.pathname.replace(/^\/|\/$/g, '') !== value.nameWithOwner) throw new Error('invalid origin repository identity');
-  const originHost = remote.stdout.trim().match(/^(?:https:\/\/|ssh:\/\/git@|git@)([^/:]+)[:/]/)?.[1];
-  if (originHost && originHost.toLowerCase() !== url.hostname.toLowerCase()) throw new Error('forge host differs from origin');
-  forgeCache = { host: url.hostname, repository: `${url.hostname}/${value.nameWithOwner}`, name: value.nameWithOwner };
-  return forgeCache;
-}
-function forgeGh(args, options = {}) {
-  const target = forgeTarget();
-  const flags = args[0] === 'api' || args[0] === 'auth' ? ['--hostname', target.host] : ['--repo', target.repository];
-  return spawnSync('gh', [...args, ...flags], options);
-}
+// The pinned runner is shared with the merge path (scripts/land-core.mjs).
+const forge = forgeRunner(repoDir);
+const forgeTarget = forge.target;
+const forgeGh = forge.gh;
 ensureBinary(devRuntime);
 ensureBinary(reviewerRuntime);
 ensureBinary("gh");
@@ -692,19 +681,16 @@ if (verdict === "request-changes") {
   if (!mergeInfo || mergeInfo.headRefOid !== reviewerHeadBefore || !Array.isArray(mergeInfo.statusCheckRollup) ||
     reviewVerdict({ reviews: mergeInfo.reviews, reviewerLogin, authorLogin: mergeInfo.author?.login, headSha: reviewerHeadBefore }) !== 'approve') die('Review/head/check state changed or is unknown; refusing merge.');
   if (git(worktreeDir, ['rev-parse', 'HEAD']).stdout.trim() !== reviewerHeadBefore || git(worktreeDir, ['status', '--porcelain']).stdout.trim()) die('Verification mutated reviewed work; refusing merge.');
-  const initialChecks = mergeInfo.statusCheckRollup;
-  if (initialChecks.length) {
-    const checks = forgeGh(["pr", "checks", prUrl, "--watch", "--fail-fast"], { stdio: "inherit", cwd: repoDir });
-    if (checks.status !== 0) die(`Required PR checks failed on ${prUrl}; refusing to merge.`);
+  // The merge itself goes through the kit's one merge path: it takes the merge lock, waits for
+  // checks, merges only the reviewed head, and confirms the commit on origin before reporting.
+  const landed = land({
+    repoDir, worktreeDir, branch: branchName, base: defaultBranch, strategy: "pr", pr: prUrl,
+    matchHead: reviewerHeadBefore, timeoutMs, gh: forgeGh, log: (line) => console.log(line),
+  });
+  if (landed.status !== "merged") {
+    die(`Reviewer approved ${prUrl}, but it was not merged (${landed.status}): ${landed.details}\n${ticketId} is left "review"; nothing was archived.`);
   }
-  const merge = forgeGh(["pr", "merge", prUrl, "--squash", "--match-head-commit", reviewerHeadBefore], { stdio: "inherit", cwd: repoDir });
-  if (merge.status !== 0) {
-    die(`Reviewer approved ${prUrl}, but \`gh pr merge\` failed (see above) — ${ticketId} is left "review" with an approved, unmerged PR.`);
-  }
-  const merged = ghPrJson(prUrl, "state,mergeCommit");
-  if (merged?.state !== "MERGED" || !merged.mergeCommit?.oid) {
-    die(`gh returned success but ${prUrl} is not confirmed MERGED; refusing to archive ${ticketId}.`);
-  }
+  const merged = { mergeCommit: { oid: landed.commit } };
   const archiveResult = spawnSync(NODE, [join(KIT_ROOT, "scripts", "board-write.mjs"), "archive", ticketId,
     "--evidence", `Approved by ${reviewerLogin}; merged ${merged.mergeCommit.oid}: ${prUrl}; tests: ${testCmd}`,
     "--board", dataPath], { stdio: "inherit", cwd: repoDir });

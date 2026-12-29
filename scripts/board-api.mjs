@@ -1,5 +1,5 @@
 import { deliveryInputs } from './delivery-contract.mjs';
-import { deliverySettings, readRecord, assertReservation } from './delivery-store.mjs';
+import { deliverySettings, readRecord, assertReservation, git } from './delivery-store.mjs';
 import { acquireOwnership } from './delivery-coordination.mjs';
 import { applyGuardedBoardTransition, criteriaFor } from './delivery-policy.mjs';
 /**
@@ -7,7 +7,10 @@ import { applyGuardedBoardTransition, criteriaFor } from './delivery-policy.mjs'
  * Callers provide a board directory or data.json path; no whole-board replacement is exposed.
  */
 import { withBoardLock, mutateBoard, boardVersion, effectiveVersion, snapshotVersion } from "./board-io.mjs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { statSync, realpathSync, accessSync, constants } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { localStatusSettings } from "./local-status.mjs";
 import { loadBoardContext, resolveBoardPaths, validateBoardContext } from "./board-context.mjs";
 import {
   validateBoard, ticketEligibilityVerdict, ELIGIBILITY_REASON_CODES, isSafeEligibilityReference,
@@ -33,18 +36,114 @@ export function getBoardVersion(options = {}) {
   });
 }
 
+/** One canonical count projection of a coherent effective board snapshot. */
+export function summarizeBoard(data, archive) {
+  const counts = new Map();
+  for (const t of data.tickets ?? []) counts.set(t.status, (counts.get(t.status) ?? 0) + 1);
+  const byStatus = Object.fromEntries(counts);
+  const activeRecords = (data.tickets ?? []).length;
+  const activeDone = byStatus.done ?? 0;
+  return { activeRecords, open: activeRecords - activeDone, activeDone, archived: (archive.tickets ?? []).length, byStatus };
+}
+
+function readSnapshot(options, paths) {
+  const context = loadBoardContext(options);
+  const verdict = validateBoardContext(context);
+  return {
+    data: context.data, archive: context.archive, config: context.config, plan: context.plan,
+    summary: verdict.errors.length ? null : summarizeBoard(context.data, context.archive),
+    version: snapshotVersion(paths.dataPath, context.localStatus),
+    archiveVersion: snapshotVersion(paths.archivePath, context.localStatus),
+    errors: verdict.errors, warnings: verdict.warnings,
+    ...(context.localStatus ? { localStatus: { ref: context.localStatus.ref, oid: context.localStatus.oid } } : {}),
+  };
+}
+
 export function readBoard(options = {}) {
   const paths = resolveBoardPaths(options);
+  return withBoardLock(paths.boardDir, () => readSnapshot(options, paths), {
+    op: "read-board", ...(options.lockOptions ?? {}),
+  });
+}
+
+// Summaries alone may be reused. Mutation/CAS and full reads still hash the actual
+// board bytes. A cache hit must match filesystem generations and the shared git
+// status commit, not merely the worktree's data.json timestamp.
+const summaryCache = new Map();
+const SUMMARY_CACHE_LIMIT = 64;
+const DEFAULT_AGENTS = fileURLToPath(new URL("../agents", import.meta.url));
+
+function statGeneration(path) {
+  try {
+    const st = statSync(path, { bigint: true });
+    accessSync(path, constants.R_OK | (st.isDirectory() ? constants.X_OK : 0));
+    return [realpathSync(path), st.dev, st.ino, st.mode, st.size, st.mtimeNs, st.ctimeNs].map(String);
+  } catch (error) {
+    if (error.code === "ENOENT") return [path, "absent"];
+    throw error;
+  }
+}
+
+function summaryGeneration(paths, agentsDir) {
+  const files = [paths.dataPath, paths.archivePath, paths.configPath,
+    join(paths.boardDir, "plan.json"), agentsDir].map(statGeneration);
+  const settings = localStatusSettings({ dataPath: paths.dataPath, configPath: paths.configPath });
+  let local = null;
+  if (settings) {
+    const head = git(settings.repo, ["rev-parse", "--verify", "--quiet", settings.ref + "^{commit}"], { allowFailure: true });
+    // An absent/corrupt/unavailable ref is never a cache hit. Full reads retain
+    // canonical behavior on repositories that have not yet created a store.
+    if (head.status !== 0) return null;
+    local = [settings.common, settings.ref, head.stdout.trim()];
+  }
+  return { key: JSON.stringify([files, local]), oid: local?.[2] ?? null };
+}
+
+function compact(snapshot) {
+  return {
+    summary: snapshot.summary, version: snapshot.version,
+    archiveVersion: snapshot.archiveVersion, errors: snapshot.errors, warnings: snapshot.warnings,
+  };
+}
+
+/** Read the canonical effective counts and versions without retaining archive records.
+ * Unchanged reads reuse a bounded, immutable projection; changed inputs always get
+ * a full canonical validation. No stale cache fallback on missing/unreadable inputs.
+ */
+export function readBoardSummary(options = {}) {
+  const paths = resolveBoardPaths(options);
+  // Preserve explicit/custom context semantics by taking the ordinary read path.
+  if (Object.keys(options).some((key) => !["boardPath", "dataPath", "archivePath", "configPath", "agentsDir", "lockOptions"].includes(key))) {
+    return compact(readBoard(options));
+  }
+  const agentsDir = options.agentsDir ? resolve(options.agentsDir) : DEFAULT_AGENTS;
+  const id = JSON.stringify([paths.dataPath, paths.archivePath, paths.configPath, agentsDir]);
   return withBoardLock(paths.boardDir, () => {
-    const context = loadBoardContext(options);
-    const verdict = validateBoardContext(context);
-    return {
-      data: context.data, archive: context.archive, config: context.config, plan: context.plan,
-      version: snapshotVersion(paths.dataPath, context.localStatus), archiveVersion: snapshotVersion(paths.archivePath, context.localStatus),
-      errors: verdict.errors, warnings: verdict.warnings,
-      ...(context.localStatus ? { localStatus: { ref: context.localStatus.ref, oid: context.localStatus.oid } } : {}),
-    };
-  }, { op: "read-board", ...(options.lockOptions ?? {}) });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = summaryGeneration(paths, agentsDir);
+      const cached = summaryCache.get(id);
+      if (before && cached?.generation === before.key) {
+        const after = summaryGeneration(paths, agentsDir);
+        if (before.key !== after?.key) continue;
+        // Refresh LRU order; callers cannot mutate a later cached response.
+        summaryCache.delete(id);
+        summaryCache.set(id, cached);
+        return structuredClone(cached.value);
+      }
+      summaryCache.delete(id);
+      const snapshot = readSnapshot(options, paths);
+      const value = compact(snapshot);
+      if (!before) return value; // no shared ref yet; avoid caching
+      const after = summaryGeneration(paths, agentsDir);
+      if (before.key !== after?.key || before.oid !== (snapshot.localStatus?.oid ?? null)) continue;
+      if (!value.errors.length && value.summary) {
+        summaryCache.set(id, { generation: before.key, value: structuredClone(value) });
+        if (summaryCache.size > SUMMARY_CACHE_LIMIT) summaryCache.delete(summaryCache.keys().next().value);
+      }
+      return value;
+    }
+    throw new BoardInputError("Board changed repeatedly while reading the summary; retry.");
+  }, { op: "read-board-summary", ...(options.lockOptions ?? {}) });
 }
 
 function eligibilitySnapshot(options = {}) {

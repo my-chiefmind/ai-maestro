@@ -118,6 +118,14 @@ Git never stores a driver command in the repository, so every clone runs `instal
 (`node maestro/bin/cli.mjs merge-driver install`), so the registered command points at a kit
 inside the repository.
 
+After a field-by-field merge the driver runs the board validator on the result. If the merge
+introduced an error neither side had (a dependency on a ticket the other branch removed, for
+example), it fails the merge and leaves the merged JSON in place: fix it, run `maestro validate`,
+then `git add` the file. The driver sees one file at a time, so run `maestro validate` after any
+merge that touched both `data.json` and `archive.json`. A clone registered before this check
+existed keeps merging without it; `maestro merge-driver status` says so, and running `install`
+again adds it.
+
 ## Process checks (opt-in)
 
 ```sh

@@ -69,6 +69,13 @@ each runtime's own sign-in storage; nothing is synced in the background. If your
 registers the server under its own name, set `"servers": { "atlassian": "<name>" }` in the
 `tracker` block of `config.json`.
 
+**Writing to the tracker** — an agent writes only on your request, and every write passes two
+checks. `maestro tracker write-check --service jira --destination ENG` passes only for a
+configured service and the destination saved in `config.json` (exit 1 otherwise), and prints
+what the agent must confirm with you. The agent then shows you the destination, the item and
+the change, and waits for your yes: one yes, one write. An unattended run, a workflow stage or
+a subagent has no one to ask, so it does not write.
+
 **From a clone** — cloning the kit instead of using npx gives the identical layout
 (`git clone https://github.com/my-chiefmind/ai-maestro.git maestro`); `npm run setup`
 then runs from inside the `maestro/` folder. If you'd rather stay at your project root,
@@ -419,6 +426,13 @@ resumable run record per ticket under `.maestro/run/`.
 `Workflow({ name: "orchestrate" })` — no args picks the next unblocked `todo` ticket;
 `"start <id>"`, `"status <id>"`, `"resume <id>"`, `"abort <id>"` address one ticket. Finished
 tickets are archived (the land-and-archive convention), never left `done` on the live board.
+
+The merge itself is one kit command, `maestro land`, whichever way a ticket is delivered: the
+Workflow's merge stage runs it, and so does `maestro run --auto-merge`. It takes the merge lock,
+merges with fixed commands (`pr`: push, pull request, checks, squash-merge; `local-push`:
+`merge --no-ff`, then push), and reports `"merged"` only once the commit is on the remote base.
+A refused merge is `"conflict"`, an unknown outcome is `"failed"`, and in both cases the ticket
+is not archived. See `maestro land --help`.
 
 ## The visual board
 

@@ -7,10 +7,16 @@
  * other value by key, so two PRs that change different tickets (or different fields of one
  * ticket) merge cleanly.
  *
- *   node <kit>/scripts/board-merge-driver.mjs %O %A %B     (base, ours — rewritten in place, theirs)
+ *   node <kit>/scripts/board-merge-driver.mjs %O %A %B %P  (base, ours — rewritten in place, theirs, path)
  *
  * A value both sides changed differently is a real conflict: the driver then falls back to
  * git's own line merge with conflict markers, names the place on stderr and exits 1.
+ *
+ * A merge that is clean field by field can still be an invalid board (a dependency on a ticket
+ * the other side removed, say). Given the path (%P), the driver runs the board validator on the
+ * result and exits 1 when the merge INTRODUCED an error neither side had, leaving the merged
+ * JSON in place to fix by hand. It sees one file at a time: a problem that only exists across
+ * data.json and archive.json together still needs `maestro validate` after the merge.
  *
  * Registering it (once per clone — git keeps drivers in .git/config, never in a commit):
  *
@@ -20,8 +26,9 @@
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateBoard } from "./board-core.mjs";
 
 class Conflict extends Error {}
 
@@ -65,15 +72,41 @@ function mergeIdList(base, ours, theirs, where) {
 }
 
 /**
+ * Validator errors the merge introduced: present in `merged`, absent from both sides. Judged
+ * against the other board file as it sits in the working tree (best effort — it may be missing
+ * or mid-merge, in which case each version is judged without it, the same way for all three).
+ */
+export function mergeIntroducedErrors(pathname, merged, ours, theirs, { cwd = process.cwd() } = {}) {
+  const isArchive = basename(pathname) === "archive.json";
+  let sibling = null;
+  try { sibling = JSON.parse(readFileSync(resolve(cwd, dirname(pathname), isArchive ? "data.json" : "archive.json"), "utf8")); } catch { /* absent or unreadable */ }
+  if (isArchive && !sibling) return [];
+  const errorsOf = (board) => {
+    const [data, archive] = isArchive ? [sibling, board] : [board, sibling];
+    return validateBoard(data, { archived: archive?.tickets ?? [], archivedEpics: archive?.epics ?? [] }).errors;
+  };
+  const known = new Set([...errorsOf(ours), ...errorsOf(theirs)]);
+  return errorsOf(merged).filter((e) => !known.has(e));
+}
+
+/**
  * Merge three board files as git hands them to a driver. Returns true on a clean merge (ours
  * rewritten), false after falling back to a line merge with conflict markers.
  */
-export function mergeBoardFiles(basePath, oursPath, theirsPath, { log = (m) => process.stderr.write(m) } = {}) {
+export function mergeBoardFiles(basePath, oursPath, theirsPath, { log = (m) => process.stderr.write(m), pathname = null, cwd = process.cwd() } = {}) {
   const read = (p) => JSON.parse(readFileSync(p, "utf8"));
   try {
-    const merged = mergeValue(read(basePath), read(oursPath), read(theirsPath));
+    const ours = read(oursPath), theirs = read(theirsPath);
+    const merged = mergeValue(read(basePath), ours, theirs);
     writeFileSync(oursPath, JSON.stringify(merged, null, 2) + "\n");
-    return true;
+    if (!pathname) return true;
+    let introduced = [];
+    try { introduced = mergeIntroducedErrors(pathname, merged, ours, theirs, { cwd }); } catch { /* validation is a check, never the reason a merge is lost */ }
+    if (!introduced.length) return true;
+    log(`board merge: ${pathname} merged without field conflicts, but the result is not a valid board:\n` +
+      introduced.map((e) => `  • ${e}\n`).join("") +
+      `The merged file is in place. Fix it, run 'maestro validate', then 'git add ${pathname}'.\n`);
+    return false;
   } catch (error) {
     const why = error instanceof Conflict ? `${error.message} changed on both sides` : `not mergeable as JSON (${error.message})`;
     log(`board merge: ${why}; falling back to a line merge.\n`);
@@ -108,7 +141,11 @@ export function mergeDriverPaths({ cwd = process.cwd(), board = null, kitRoot = 
     throw new Error(`The kit at ${kitRoot} is outside the repository, so every clone could not run it. Use the kit vendored into the repository (maestro/bin/cli.mjs merge-driver install).`);
   }
   const patterns = BOARD_FILES.map((f) => `${boardRel ? `${boardRel}/` : ""}${f}`);
-  return { repoRoot, boardRel, driverRel, patterns, command: `node ${driverRel} %O %A %B` };
+  // Git runs this through a shell: quote a path that is not plain, or a space in it breaks every merge.
+  const driverArg = /^[A-Za-z0-9_./-]+$/.test(driverRel) ? driverRel : `'${driverRel.replace(/'/g, `'\\''`)}'`;
+  return { repoRoot, boardRel, driverRel, patterns, command: `node ${driverArg} %O %A %B %P`,
+    // What installs before the validation step registered. Still works; it merges without validating.
+    legacyCommand: `node ${driverRel} %O %A %B` };
 }
 
 const attributeLine = (pattern) => `${pattern} merge=${DRIVER_NAME}`;
@@ -119,7 +156,8 @@ export function mergeDriverStatus(opts = {}) {
   const attrsPath = join(p.repoRoot, ".gitattributes");
   const attrs = existsSync(attrsPath) ? readFileSync(attrsPath, "utf8").split(/\r?\n/) : [];
   const missing = p.patterns.filter((pat) => !attrs.includes(attributeLine(pat)));
-  return { ...p, driver, configured: driver === p.command, attributes: missing.length === 0, missingAttributes: missing };
+  return { ...p, driver, configured: driver === p.command || driver === p.legacyCommand, validates: driver === p.command,
+    attributes: missing.length === 0, missingAttributes: missing };
 }
 
 export function installMergeDriver(opts = {}) {
@@ -168,7 +206,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       else if (op === "uninstall") process.stdout.write(`\n  ✓ Board merge driver removed from ${r.repoRoot} (git config and .gitattributes).\n\n`);
       else process.stdout.write(`
   Board merge driver (${DRIVER_NAME})
-  git config:     ${r.configured ? `✓ ${r.command}` : r.driver ? `✗ points elsewhere: ${r.driver}` : "✗ not registered in this clone"}
+  git config:     ${r.configured ? `✓ ${r.driver}${r.validates ? "" : "\n                  (registered before merge validation existed: run 'maestro merge-driver install' to add it)"}` : r.driver ? `✗ points elsewhere: ${r.driver}` : "✗ not registered in this clone"}
   .gitattributes: ${r.attributes ? `✓ ${r.patterns.join(", ")}` : `✗ missing: ${r.missingAttributes.join(", ")}`}
 ${op === "install" ? "\n  Commit .gitattributes. Every other clone runs 'maestro merge-driver install' once: git\n  never stores a driver command in the repository.\n" : ""}
 `);
@@ -179,7 +217,7 @@ ${op === "install" ? "\n  Commit .gitattributes. Every other clone runs 'maestro
       process.exit(2);
     }
   }
-  if (argv.length !== 3 || ["help", "--help", "-h"].includes(op)) {
+  if (![3, 4].includes(argv.length) || ["help", "--help", "-h"].includes(op)) {
     process.stdout.write(`
   maestro merge-driver — merge board/data.json and archive.json by ticket id (opt-in)
 
@@ -187,10 +225,10 @@ ${op === "install" ? "\n  Commit .gitattributes. Every other clone runs 'maestro
     maestro merge-driver status    [--board <dir>] [--json]   exit 1 when not fully registered
     maestro merge-driver uninstall [--board <dir>] [--json]
 
-  Git runs the driver itself as: node <kit>/scripts/board-merge-driver.mjs %O %A %B
+  Git runs the driver itself as: node <kit>/scripts/board-merge-driver.mjs %O %A %B %P
 `);
     process.exit(!argv.length || ["help", "--help", "-h"].includes(op) ? 0 : 2);
   }
-  const [basePath, oursPath, theirsPath] = argv;
-  process.exit(mergeBoardFiles(basePath, oursPath, theirsPath) ? 0 : 1);
+  const [basePath, oursPath, theirsPath, pathname = null] = argv;
+  process.exit(mergeBoardFiles(basePath, oursPath, theirsPath, { pathname }) ? 0 : 1);
 }

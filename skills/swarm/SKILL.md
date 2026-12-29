@@ -215,9 +215,24 @@ when `autoMerge` is enabled and the checkout has the exclusive merge lock
 (`runtime.mergeLock.available`). When it is false, fail closed and queue approved PRs for manual
 merge.
 
-Merge one PR at a time: take the lock with `maestro swarm lock --holder <your session id>
---ticket <id>` (exit 3 means another merge holds it — leave the PR queued for the next wave),
-merge, then `maestro swarm unlock --holder <your session id>`, also when the merge fails.
+Merge one PR at a time, and only with the kit's merge command:
+
+```sh
+maestro land --branch <branch> --strategy pr --pr <url> --match-head <reviewed sha>
+```
+
+It takes the merge lock itself, waits for checks, merges only the reviewed commit, and confirms
+the merge commit on the default branch. Read the JSON on its last line: archive the ticket only
+for `"status": "merged"`; on `"conflict"` or `"failed"` leave the PR queued and report
+`details`. A held lock is reported as `"failed"` with `"lockHeld": true`: retry on the next
+wave. Do not run `gh pr merge`, `git merge` or `git push` to the default branch yourself. If you
+already hold the lock (`maestro swarm lock --holder <your session id>`), pass
+`--lock-holder <your session id>` and release it afterwards with `maestro swarm unlock`, also
+when the merge fails.
+
+The lock orders merges started from this checkout and its worktrees. It does not reach another
+clone or host: there the git host decides, through branch protection and required checks, and a
+rejected merge comes back as `"conflict"`.
 
 Automatic merge is allowed only when `autoMerge` is enabled and all of these are true:
 

@@ -41,7 +41,8 @@ This is enforced by tests, not just convention — see
 this package or to the `package.json` that `maestro setup` vendors into a user's repo.
 
 The kit no longer vendors a UI with its own dependency tree. `npm run board` runs
-`npx --yes @mychiefmind/ai-maestro-web-ui`, which fetches that separate package from your npm
+`npx --yes @mychiefmind/ai-maestro-web-ui@0.1`, which fetches that separate package, pinned to
+the 0.1 release line, from your npm
 registry — only when a user explicitly starts the board, never during install. During
 `maestro setup` it is behind a y/n prompt, and a run without a TTY never starts it.
 

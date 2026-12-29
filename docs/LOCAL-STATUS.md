@@ -174,3 +174,31 @@ If the checkout's current files are enough, `readTicket({ boardPath, id }).ticke
   `maestro status import` or a normal write to correct it.
 - Guarded delivery attestations (`ticket.delivery`) stay in git. They are checked against
   commits.
+
+## Canonical reporting and cross-clone coordination
+
+For operational reporting, read the registered primary checkout with
+maestro ticket read --json --board maestro/board/data.json. The response's
+summary is computed from the same effective data/archive snapshot and generation:
+activeRecords includes Done still on the board; open excludes Done; archived
+is separate. Status counts are lifecycle facts, not proof of merged code or release.
+Include checkout HEAD, versions and localStatus oid in reports. If unavailable,
+report unknown; never use raw main JSON as a silent fallback.
+
+Definitions may differ legitimately across branch snapshots before merge; the
+shared local ref supplies status for definitions present in that snapshot, not
+tickets absent from that branch. Therefore use one registered primary definition
+snapshot per project for portfolio counts; branch-specific review can overlay
+the reviewed commit separately. A sync PR materializes status/archive in
+origin/main with guarded evidence, preserving history. It is not instantaneous.
+
+The Git common directory is shared by linked worktrees on one clone, not by
+independent clones or computers. A durable cross-clone mode needs a configured
+authoritative remote coordination ref or service, append-only history,
+compare-and-swap generation, divergence refusal (no force-push), conflict
+reconciliation, durable ID reservation receipts covering historical/archive IDs,
+and explicit authorization before publishing private status data. Guarded
+delivery already has reservations; unguarded next-id is only a proposal.
+Do not infer cross-clone synchronization from a local ref name. Until this
+broader migration is implemented, use the designated Mac mini as the operating
+status authority, and guarded status-sync PRs for reviewed remote snapshots.

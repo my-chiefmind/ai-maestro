@@ -24,7 +24,7 @@
  * No third-party dependencies.
  */
 
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import {
   existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, openSync, closeSync, statSync,
   fsyncSync, mkdirSync,
@@ -116,7 +116,13 @@ function readHolder(lockPath) {
  *
  * @template T
  * @param {string} boardDir
- * @param {(ctx: {lockPath: string}) => T} fn
+ * Ownership: the holder record carries a random token. Release removes the lock only while it
+ * still carries that token, so a holder that stalled past `staleMs` and was stolen from cannot
+ * delete its successor's lock. `ctx.assertHeld()` is the fence for the write itself: it throws
+ * BoardLockError when the lock is no longer this holder's, and writers call it immediately
+ * before changing anything on disk.
+ *
+ * @param {(ctx: {lockPath: string, assertHeld: () => void}) => T} fn
  * @param {{timeoutMs?: number, staleMs?: number, op?: string, lockName?: string, onStaleSteal?: (h: any) => void}} [opts]
  * @returns {T}
  */
@@ -125,6 +131,19 @@ export function withBoardLock(boardDir, fn, opts = {}) {
   const lockPath = join(boardDir, lockName);
   const deadline = Date.now() + timeoutMs;
   let fd = null;
+  const token = randomUUID();
+  let recorded = false;
+  const held = () => readHolder(lockPath)?.token === token;
+  const assertHeld = () => {
+    if (held()) return;
+    const holder = readHolder(lockPath);
+    throw new BoardLockError(
+      `Lost the board lock at ${lockPath} before writing (${op}): it was held longer than ${staleMs}ms ` +
+      `and ${holder ? `pid ${holder.pid ?? "?"} took it over` : "was released by another process"}. ` +
+      `Nothing was written. Re-read the board and retry.`,
+      { path: lockPath, holder, staleMs },
+    );
+  };
 
   for (;;) {
     try {
@@ -164,13 +183,15 @@ export function withBoardLock(boardDir, fn, opts = {}) {
   }
 
   try {
-    writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), op }));
+    writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString(), op, token }));
+    recorded = true;
     closeSync(fd);
     fd = null;
-    return fn({ lockPath });
+    return fn({ lockPath, assertHeld });
   } finally {
     if (fd !== null) { try { closeSync(fd); } catch { /* already closed */ } }
-    try { unlinkSync(lockPath); } catch { /* stolen as stale, or never created */ }
+    // Only our own lock: after a stale steal the file at this path belongs to someone else.
+    if (!recorded || held()) { try { unlinkSync(lockPath); } catch { /* already gone */ } }
   }
 }
 
@@ -197,10 +218,12 @@ export function withBoardLock(boardDir, fn, opts = {}) {
  *
  * `_afterFirstWrite` is an internal test seam, not public API: called with the path just
  * written when both files change, before the second write. Tests throw from it to simulate
- * a crash between the renames.
+ * a crash between the renames. `_beforeWrite` (just before the lock fence) and
+ * `_afterStoreCommit` (between the status-store commit and the file writes) are the same kind
+ * of seam.
  * @returns {{result: any, version: string, archiveVersion: string, changed: boolean}}
  */
-export function mutateBoard({ dataPath, archivePath, configPath, mutate, expectVersion, validate, op = "write", dryRun = false, lockOptions = {}, _afterFirstWrite }) {
+export function mutateBoard({ dataPath, archivePath, configPath, mutate, expectVersion, validate, op = "write", dryRun = false, lockOptions = {}, _afterFirstWrite, _afterStoreCommit, _beforeWrite }) {
   const boardDir = dirname(dataPath);
   const archPath = archivePath ?? join(boardDir, "archive.json");
   // Opt-in machine-local status (config.localStatus). Off: everything below is exactly the
@@ -208,11 +231,11 @@ export function mutateBoard({ dataPath, archivePath, configPath, mutate, expectV
   // order, so two writers cannot deadlock), and the mutation sees and changes the logical board.
   const status = localStatusSettings({ dataPath, configPath });
 
-  return withBoardLock(boardDir, () => status
-    ? withStatusLock(status, () => mutateLocked(status), { op, ...lockOptions })
-    : mutateLocked(null), { op, ...lockOptions });
+  return withBoardLock(boardDir, ({ assertHeld }) => status
+    ? withStatusLock(status, () => mutateLocked(status, assertHeld), { op, ...lockOptions })
+    : mutateLocked(null, assertHeld), { op, ...lockOptions });
 
-  function mutateLocked(status) {
+  function mutateLocked(status, assertHeld) {
     const shared = status ? readStore(status) : null;
     const onDisk = status ? compositeVersion(boardVersion(dataPath), shared.oid) : boardVersion(dataPath);
     // CAS against writers that never took the lock (hand edits, the web dashboard, a stray agent).
@@ -276,10 +299,14 @@ export function mutateBoard({ dataPath, archivePath, configPath, mutate, expectV
     const archChanged = (split ? !same(split.archive, fileArchive) : out.archive !== undefined) &&
       (!existsSync(archPath) || readFileSync(archPath, "utf8") !== archText);
     let storeOid = shared?.oid ?? null;
+    // Fence: everything above ran on a board read under the lock. If the lock was stolen as
+    // stale meanwhile, that read is no longer current and writing it would drop the thief's change.
+    if (!dryRun) { _beforeWrite?.(); assertHeld(); }
     // The store goes first: its compare-and-swap is the step that can lose to a concurrent
     // writer, and failing it must leave the files untouched too.
     if (split?.storeChanged && !dryRun) {
       storeOid = commitStore(status, shared.oid, split.store, logEntry(status, op, split.changes));
+      _afterStoreCommit?.(storeOid);
     }
 
     // Recovery copies of whatever is about to be replaced (T-034). Best effort: a failed

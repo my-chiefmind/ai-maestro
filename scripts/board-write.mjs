@@ -270,9 +270,9 @@ if (op === "read") {
   // The logical board: with config.localStatus on, the files overlaid with the shared status
   // store. Agents read this instead of opening data.json, which no longer holds live status.
   try {
-    const { data, archive, version, archiveVersion, errors, warnings, localStatus } =
+    const { data, archive, summary, version, archiveVersion, errors, warnings, localStatus } =
       readBoard({ dataPath, archivePath, ...(flag("config") ? { configPath: resolve(flag("config")) } : {}) });
-    if (JSON_OUT) process.stdout.write(JSON.stringify({ ok: true, data, archive, version, archiveVersion, errors, warnings, localStatus: localStatus ?? null }) + "\n");
+    if (JSON_OUT) process.stdout.write(JSON.stringify({ ok: true, data, archive, summary, version, archiveVersion, errors, warnings, localStatus: localStatus ?? null }) + "\n");
     else process.stdout.write(JSON.stringify({ data, archive }, null, 2) + "\n");
     process.exit(0);
   } catch (error) {

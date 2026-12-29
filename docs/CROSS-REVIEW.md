@@ -86,16 +86,21 @@ not a shortcut around the rest of the kit's safety rules. One invocation:
      rerun review with `--resume`. The worktree is preserved; in-scope defects do not create
      a separate blocker ticket.
    - **comment** → the ticket stays `review`; the comment is on the PR for a human to read.
-   - **approve** → with `--auto-merge`, re-runs local verification, waits for reported PR
-     checks, squash-merges, confirms GitHub recorded the merge commit, archives the ticket with
-     evidence, and cleans up the worktree/branch. Without `--auto-merge` (the
+   - **approve** → with `--auto-merge`, re-runs local verification, then merges through
+     `maestro land`, the same merge path the orchestrator Workflow uses: it takes the merge
+     lock, waits for reported PR checks, squash-merges only the reviewed commit, and confirms
+     the merge commit on the default branch. Only then is the ticket archived with evidence
+     and the worktree/branch cleaned up. Without `--auto-merge` (the
      default), the PR is left approved and unmerged, and the command prints exactly what to
      run to finish landing it by hand.
 
 Set `MAESTRO_REVIEWER_GH_TOKEN` to the reviewer account's token. The runner resolves both GitHub
 logins and refuses the handoff if they are the same; GitHub does not permit a pull-request
 author to provide an independent approval. The token is environment-only so it does not appear
-in command history or process arguments, and every non-dry run requires it.
+in command history or process arguments, and every non-dry run requires it. The runner removes
+it from the environment it passes on: the developer stage, the test command and the dependency
+install never see it, and only the reviewer stage receives it. Use a token scoped to this
+repository's pull requests.
 
 Merging is never automatic unless you pass `--auto-merge` — a hard-to-reverse, shared-branch
 action stays confirm-first by default, independent of whatever the reviewer decided. Every

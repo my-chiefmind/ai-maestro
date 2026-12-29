@@ -64,14 +64,33 @@ silently.
 
 ## 3. Correlate with the board
 
-Read `{{BOARD}}/data.json` (active) and `{{BOARD}}/archive.json` (landed). Ticket ids show up
-in branch names and commit subjects — that's the join key. Match on the id, not on prose.
+Use the public effective-board reader; raw Git JSON is a historical snapshot, not live
+progress. From the registered primary checkout run:
 
-Place each ticket in exactly one bucket, and prefer git over the board when they disagree:
+```sh
+maestro ticket read --json --board {{BOARD}}/data.json
+```
+
+Use its effective `data`, `archive`, `summary`, `version`, `archiveVersion`
+and `localStatus` generation. With older versions compute active records from
+effective data, open = active records minus status done, and archived from
+effective archive. Record source checkout, its HEAD, store oid and timestamp.
+Never combine raw main counts with effective worktree counts or add counts
+from multiple worktrees. If the command fails or validation errors are present,
+mark canonical counts unavailable; do not silently substitute raw counts.
+Git-only evidence is kept in a separate section, with its own revision.
+
+Ticket ids appear in branch names and commit subjects: match exact ids. Code
+merge status and board progress are distinct facts. A merged commit is evidence
+of delivery, not proof that every acceptance gate passed. An effective archived
+ticket is never an open ticket merely because raw main still shows it.
+
+Place effective tickets in exactly one delivery evidence bucket, preserving their
+canonical lifecycle status:
 
 | Bucket | Evidence |
 | --- | --- |
-| **Landed** | in `archive.json`, or its commits are merged into the default branch |
+| **Landed** | effective archive entry with completed status, or code commits merged into default branch (report separately from acceptance) |
 | **In flight** | unmerged branch or live worktree with commits |
 | **In progress** | uncommitted changes in a worktree |
 | **Claimed but empty** | `in-progress` on the board with no branch and no worktree |
@@ -81,8 +100,7 @@ The last bucket is the one worth surfacing loudly — it's a claim nothing is be
 blocks the ticket from ever being picked up again. Report it and hand the diagnosis to
 `orchestration-health`; don't fix it here.
 
-If the board files are missing or unparseable, say so and produce the git-only report — the
-per-repo half still stands on its own.
+If effective board data is unavailable, report canonical counts unknown. Git-only observations may still be reported, clearly labelled. A separate commit-scoped review may use the public overlayLocalStatus API on Git snapshots; it must not silently promote raw snapshot counts to current facts.
 
 ## Output
 

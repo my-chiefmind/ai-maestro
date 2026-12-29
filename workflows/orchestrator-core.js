@@ -22,6 +22,7 @@
  *   RUNS:         string,  // absolute path to the run-record directory
  *   VALIDATE_CMD: string,  // command that validates the board (run after every board write)
  *   TICKET_CMD:   string,  // the guarded board writer (scripts/board-write.mjs)
+ *   LAND_CMD:     string,  // the one merge command (scripts/land.mjs)
  *   MERGE_STRATEGY: "local-push" | "pr",
  *   PUBLISH_BOARD: boolean, // commit+push board transitions (false = write locally only)
  *   REPO_PATH: { [area]: string },   // area → repo directory (single-repo: all → PROJECT_ROOT)
@@ -40,6 +41,34 @@ function shellArg(value) {
   const text = String(value);
   if (/\x00/.test(text)) throw new Error("command argument contains NUL");
   return "'" + text.replace(/'/g, "'\\''") + "'";
+}
+
+// Remove a worktree only when it holds nothing uncommitted. A forced removal deletes untracked
+// and modified files that no branch holds, so a dirty worktree is left in place and reported.
+// A worktree that is already gone is a no-op.
+function removeWorktreeIfClean(repoPath, worktreePath) {
+  const wt = shellArg(worktreePath);
+  return `if [ ! -d ${wt} ]; then echo WORKTREE_ABSENT; ` +
+    `elif [ -n "$(git -C ${wt} status --porcelain 2>&1)" ]; then echo WORKTREE_KEPT_DIRTY; ` +
+    `else git -C ${shellArg(repoPath)} worktree remove ${wt} && echo WORKTREE_REMOVED || echo WORKTREE_KEPT_DIRTY; fi`;
+}
+
+// A branch left by an earlier run is deleted only when it holds no commit of its own. One that
+// does is renamed aside, so a retry never destroys work an abort or a block said was kept.
+// Needs an up-to-date origin/main: fetch first.
+function retireStaleBranch(repoPath, branch) {
+  const repo = shellArg(repoPath), ref = shellArg("refs/heads/" + branch);
+  return `if git -C ${repo} show-ref --verify --quiet ${ref}; then ` +
+    `if [ "$(git -C ${repo} rev-list --count origin/main..${ref})" = "0" ]; then git -C ${repo} branch -D ${shellArg(branch)}; ` +
+    `else git -C ${repo} branch -m ${shellArg(branch)} ${shellArg(branch + "-prev-")}"$(date +%Y%m%d%H%M%S)" && echo BRANCH_KEPT_RENAMED; fi; fi`;
+}
+
+// A merge counts only when the merge agent reported it in the structured form AND a separate
+// read-only check found that commit on origin/main. Free text is never evidence of a merge.
+function mergeConfirmed(mergeResult, verification) {
+  return !!mergeResult && mergeResult.status === "merged" &&
+    typeof mergeResult.commit === "string" && /^[0-9a-f]{7,40}$/i.test(mergeResult.commit) &&
+    !!verification && verification.onRemoteMain === true;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -72,6 +101,8 @@ const BOARD_REPO = BOARD.replace(/[\/\\]board[\/\\][^\/\\]+$/, "");
 // which is correct in the vendored layout (kit IS the board's parent) and wrong in the
 // capsule layout — which is exactly why sync injects it instead.
 const TICKET_CMD = PROJECT_CONFIG.TICKET_CMD || `node ${shellArg(BOARD_REPO + "/scripts/board-write.mjs")}`;
+// The kit's one merge command (scripts/land.mjs). Injected like TICKET_CMD, with the same fallback.
+const LAND_CMD = PROJECT_CONFIG.LAND_CMD || `node ${shellArg(BOARD_REPO + "/scripts/land.mjs")}`;
 
 // How every board-writing prompt must handle the command's exit codes. Exit 2 is the
 // contended case — another writer held the lock or the board moved — and is precisely the
@@ -225,6 +256,36 @@ const RUN_RECORD_SCHEMA = {
     handoffs:        { type: "array", items: { type: "object" } },
     blockerTicket:   { type: "string" },
     fixLoops:        { type: "integer" },
+    mergeCommit:     { type: "string" },
+  },
+};
+
+const MERGE_SCHEMA = {
+  type: "object",
+  required: ["status"],
+  properties: {
+    status:  { type: "string", enum: ["merged", "conflict", "failed"] },
+    commit:  { type: "string" },
+    pr:      { type: "string" },
+    details: { type: "string" },
+  },
+};
+
+const MERGE_VERIFICATION_SCHEMA = {
+  type: "object",
+  required: ["onRemoteMain"],
+  properties: {
+    onRemoteMain: { type: "boolean" },
+    evidence:     { type: "string" },
+  },
+};
+
+const WORKTREE_SETUP_SCHEMA = {
+  type: "object",
+  required: ["ready"],
+  properties: {
+    ready:  { type: "boolean" },
+    detail: { type: "string" },
   },
 };
 
@@ -683,17 +744,23 @@ async function confirmTicket(ticket, repoPath, agentType, branch) {
 }
 
 async function setupWorktree(repoPath, worktreePath, branch) {
-  await agent(
+  return await agent(
     `Set up an isolated git worktree for the orchestrate workflow. The target repo is at ${repoPath}.
 
   Run these steps in order, and STOP/report if any fails:
   1. Confirm the primary checkout is on main:
        git -C ${shellArg(repoPath)} rev-parse --abbrev-ref HEAD   # must print "main"; if not, git -C ${shellArg(repoPath)} checkout main
-  2. Clean up any stale residue from a previous run:
-       git -C ${shellArg(repoPath)} worktree remove ${shellArg(worktreePath)} --force  2>/dev/null || true
-       git -C ${shellArg(repoPath)} branch -D ${shellArg(branch)}  2>/dev/null || true
-  3. Fetch and create the worktree off the remote main:
+  2. Fetch, then clear residue from a previous run WITHOUT destroying work. Run exactly these;
+     never add --force and never delete a branch by hand:
        git -C ${shellArg(repoPath)} fetch origin
+       ${removeWorktreeIfClean(repoPath, worktreePath)}
+     If that prints WORKTREE_KEPT_DIRTY, an earlier run left uncommitted files there: STOP,
+     change nothing else, and return ready=false with detail naming the path.
+       git -C ${shellArg(repoPath)} worktree prune
+       ${retireStaleBranch(repoPath, branch)}
+     BRANCH_KEPT_RENAMED means the old branch held commits and was renamed aside; mention the
+     new name in detail and continue.
+  3. Create the worktree off the remote main:
        git -C ${shellArg(repoPath)} worktree add ${shellArg(worktreePath)} -b ${shellArg(branch)} origin/main
   4. Do not copy .env files, credentials, or other local secrets into the worktree.
      Use the project's documented test configuration. If required configuration is missing,
@@ -703,8 +770,8 @@ async function setupWorktree(repoPath, worktreePath, branch) {
   6. Re-confirm the PRIMARY checkout is still on main:
        git -C ${shellArg(repoPath)} rev-parse --abbrev-ref HEAD   # must still print "main"
 
-  Return a short confirmation that the worktree at ${worktreePath} is on branch ${branch} and the primary checkout is on main.`,
-    { label: `worktree-setup-${branch}` }
+  Return ready=true only if every step succeeded: the worktree at ${worktreePath} is on branch ${branch} and the primary checkout is on main. Otherwise ready=false with detail.`,
+    { label: `worktree-setup-${branch}`, schema: WORKTREE_SETUP_SCHEMA }
   );
 }
 
@@ -721,37 +788,48 @@ async function verifyWorktree(repoPath, worktreePath, branch) {
 }
 
 async function mergeAgent(repoPath, worktreePath, branch, id, name) {
-  // Two strategies, both end PUSHED — a local-only merge is not done.
-  const prFlow = `Land branch "${branch}" via a PULL REQUEST (protected main — never merge locally), then tear down the isolated worktree.
+  // Both strategies go through the kit's one merge command (scripts/land.mjs), the same code
+  // \`maestro run --auto-merge\` uses: it takes the merge lock, runs fixed commands, and reports
+  // "merged" only when the commit is on origin/main. The agent runs it and relays its result;
+  // it does not choose merge commands, and it never tears the worktree down.
+  const strategyArgs = MERGE_STRATEGY === "pr"
+    ? `--strategy pr --title ${shellArg(name + " (" + id + ")")} --body ${shellArg("Automated orchestrator delivery for ticket " + id + ".")} --delete-remote-branch --sync-base`
+    : `--strategy local-push --message ${shellArg("Merge " + id + ": " + name)}`;
+  return await agent(
+    `Land branch "${branch}" for ticket ${id}. Run exactly this one command and wait for it to exit (it may wait on pull request checks for a long time; do not interrupt it):
 
-  Instructions:
-  1. git -C ${shellArg(worktreePath)} push -u origin ${shellArg(branch)}
-  2. From ${shellArg(worktreePath)}: gh pr create --head ${shellArg(branch)} --title ${shellArg(name + " (" + id + ")")} --body ${shellArg("Automated orchestrator delivery for ticket " + id + ".")}
-  3. From ${shellArg(worktreePath)}: gh pr merge ${shellArg(branch)} --squash --delete-branch — if required checks are pending, wait (gh pr checks ${shellArg(branch)} --watch); if checks FAIL or the merge is refused, return status="conflict" with the failing check/conflict details and STOP — do NOT remove the worktree.
-  4. If the PR merges:
-       git -C ${shellArg(repoPath)} checkout main && git -C ${shellArg(repoPath)} pull --ff-only
-       git -C ${shellArg(repoPath)} worktree remove ${shellArg(worktreePath)} --force
+       ${LAND_CMD} --repo ${shellArg(repoPath)} --worktree ${shellArg(worktreePath)} --branch ${shellArg(branch)} ${strategyArgs}
+
+     The LAST line it prints is a JSON object: {"status","commit","pr","verified","details"}.
+     Return those fields exactly as printed: status, commit (omit if absent), pr (omit if absent), details.
+     If the command printed no such line, return status="failed" with details=<what it printed>.
+     Do NOT run git merge, git push, gh pr merge or any other merge command yourself, do NOT retry the command, do NOT force anything, and do NOT remove the worktree or delete the branch: teardown is a separate step that runs only after the merge is verified.`,
+    { label: `merge-${id}`, schema: MERGE_SCHEMA }
+  );
+}
+
+// Independent, read-only check of a claimed merge: the commit must be on the remote main.
+async function verifyMerge(repoPath, commit, id) {
+  return await agent(
+    `Verify a claimed merge. Run ONLY these read-only commands in order and report what they print:
+       git -C ${shellArg(repoPath)} fetch origin
+       git -C ${shellArg(repoPath)} merge-base --is-ancestor ${shellArg(commit)} origin/main && echo MERGE_ON_MAIN || echo MERGE_NOT_ON_MAIN
+     Return onRemoteMain (boolean: true ONLY if the second command printed MERGE_ON_MAIN) and evidence (the exact output). Do not merge, push, or fix anything.`,
+    { label: `verify-merge-${id}`, schema: MERGE_VERIFICATION_SCHEMA }
+  );
+}
+
+// Runs only after a verified merge: the work is on origin/main, so the branch can go. The
+// worktree is still removed only when clean.
+async function teardownMerged(repoPath, worktreePath, branch, id) {
+  return await agent(
+    `The merge of ${id} is verified on origin/main. Tear down its isolated worktree. Run exactly:
+       ${removeWorktreeIfClean(repoPath, worktreePath)}
        git -C ${shellArg(repoPath)} branch -D ${shellArg(branch)} 2>/dev/null || true
-  5. Confirm: git -C ${shellArg(repoPath)} rev-parse --abbrev-ref HEAD   # must print "main", up to date with origin/main
-  6. Return status="merged" with the squash-merge commit SHA and PR number, or status="conflict" with details.`;
-
-  const localFlow = `Merge branch "${branch}" into main in the PRIMARY checkout at ${repoPath}, PUSH it, then tear down the isolated worktree.
-
-  Instructions:
-  1. git -C ${shellArg(repoPath)} checkout main && git -C ${shellArg(repoPath)} pull --ff-only
-  2. git -C ${shellArg(repoPath)} merge --no-ff ${shellArg(branch)} -m ${shellArg("Merge " + id + ": " + name)}
-  3. If there are conflicts: return status="conflict" and list the conflicting files. Abort the merge and STOP — do NOT remove the worktree.
-  4. If merge succeeds:
-       git -C ${shellArg(repoPath)} push origin main    # REQUIRED — a local-only merge is not done
-       git -C ${shellArg(repoPath)} worktree remove ${shellArg(worktreePath)} --force
-       git -C ${shellArg(repoPath)} branch -D ${shellArg(branch)}
-  5. Confirm the primary checkout is on main and pushed:
-       git -C ${shellArg(repoPath)} rev-parse --abbrev-ref HEAD   # must print "main"
-       git -C ${shellArg(repoPath)} rev-list --count origin/main..main   # must print 0 after push
-  6. If the push is rejected (protected branch / non-fast-forward): return status="conflict" with the rejection — do NOT force-push.
-  7. Return status="merged" with the merge commit SHA, or status="conflict" with details.`;
-
-  return await agent(MERGE_STRATEGY === "pr" ? prFlow : localFlow, { label: `merge-${id}` });
+     If the first command prints WORKTREE_KEPT_DIRTY, leave the worktree in place (never use --force) and say so.
+     Return a one-line confirmation.`,
+    { label: `teardown-${id}` }
+  );
 }
 
 // ── Blocker / terminal helpers ────────────────────────────────────────────────
@@ -811,8 +889,10 @@ async function blockTicket(record, board, desc, tag, blockerArea, blockerAgent) 
     back in its JSON — do not choose one yourself, or two concurrent blockers collide.
 ${BOARD_RETRY}
 ${BOARD_EPILOGUE}
-    Then clean up the isolated worktree (the work is preserved on branch ${record.branch}):
-       git -C ${shellArg(record.repoPath)} worktree remove ${shellArg(record.worktree)} --force  2>/dev/null || true
+    Then clean up the isolated worktree (committed work is preserved on branch ${record.branch}):
+       ${removeWorktreeIfClean(record.repoPath, record.worktree)}
+    WORKTREE_KEPT_DIRTY means it holds uncommitted files that exist nowhere else: leave it in
+    place (never use --force) and name its path in the summary.
     Confirm ${record.repoPath} is on main afterward.
 
     Return outcome="blocked", ticketId="${record.ticket}", blockerTicket=<the id the command allocated, from its JSON>, blockerDesc="${desc}", summary.`,
@@ -829,14 +909,14 @@ ${BOARD_EPILOGUE}
 // See blockTicket: `board` is not used to allocate the blocker id.
 async function mergeFailed(record, board, detail) {
   const outcome = await agent(
-    `Merge of ${record.ticket} failed with conflicts.
+    `Merge of ${record.ticket} failed or could not be verified on origin/main.
     Merge result: ${detail}
 
     Block the ticket and file the blocker in one guarded write:
 
       ${TICKET_CMD} block ${shellArg(record.ticket)} --board ${shellArg(BOARD)} --json \\
         --name ${shellArg("BLOCKER: " + record.ticket + " merge-conflict")} \\
-        --desc ${shellArg("Merge conflict on branch " + record.branch + ": " + detail)} \\
+        --desc ${shellArg("Merge failed or unverified on branch " + record.branch + ": " + detail)} \\
         --epic ${shellArg(record.epicId)} --area ${shellArg(record.area || "")} --failure-kind merge-conflict
 
     The blocker's id is allocated by the command and returned in its JSON — do not pick one.
@@ -1047,8 +1127,16 @@ async function doMerge(record, board) {
   }
   log(`Merging ${record.ticket} (${record.branch}) into ${record.repoPath} main...`);
   const mergeResult = await mergeAgent(record.repoPath, record.worktree, record.branch, record.ticket, record.name);
-  const ok = mergeResult && !String(mergeResult).toLowerCase().includes("conflict");
-  if (!ok) return await mergeFailed(record, board, mergeResult);
+  const claimed = mergeResult && mergeResult.status === "merged" && mergeResult.commit;
+  const verification = claimed ? await verifyMerge(record.repoPath, mergeResult.commit, record.ticket) : null;
+  if (!mergeConfirmed(mergeResult, verification)) {
+    const detail = claimed
+      ? `agent reported merge commit ${mergeResult.commit}, but it was not found on origin/main (${verification?.evidence || "no evidence"})`
+      : (mergeResult?.details || "merge agent did not report a merge");
+    return await mergeFailed(record, board, detail);
+  }
+  record.mergeCommit = mergeResult.commit;
+  await teardownMerged(record.repoPath, record.worktree, record.branch, record.ticket);
 
   record.status = "done";
   record.completedStages.push("merge");
@@ -1126,7 +1214,11 @@ ${BOARD_EPILOGUE}
   await writeRecord(record);
 
   log(`Setting up isolated worktree for ${ticket.id}...`);
-  await setupWorktree(repoPath, worktree, branch);
+  const setup = await setupWorktree(repoPath, worktree, branch);
+  if (!setup || setup.ready !== true) {
+    return await blockTicket(record, board,
+      `worktree setup failed: ${setup?.detail || "no confirmation from the setup step"}`, "worktree-setup");
+  }
 
   return await runPlan(record, board);
 }
@@ -1229,8 +1321,9 @@ async function doAbort(id) {
   leaseRelease(r);
   await writeRecord(r);
   await agent(
-    `Abort the orchestrate run for ${r.ticket}. Remove the isolated worktree but KEEP the branch for inspection:
-       git -C ${shellArg(r.repoPath)} worktree remove ${shellArg(r.worktree)} --force  2>/dev/null || true
+    `Abort the orchestrate run for ${r.ticket}. Remove the isolated worktree if it is clean, and KEEP the branch for inspection:
+       ${removeWorktreeIfClean(r.repoPath, r.worktree)}
+     WORKTREE_KEPT_DIRTY means it holds uncommitted files: leave it in place (never use --force) and say so.
      Confirm ${shellArg(r.repoPath)} is on main: git -C ${shellArg(r.repoPath)} rev-parse --abbrev-ref HEAD
      Then return the ticket to the queue:
 
@@ -1240,8 +1333,8 @@ ${BOARD_EPILOGUE}
      Return a short confirmation.`,
     { label: `abort-${r.ticket}` }
   );
-  log(`Aborted ${id} at stage ${r.stage}; worktree removed, branch ${r.branch} kept`);
-  return { outcome: "aborted", ticketId: id, branch: r.branch, summary: `aborted at stage ${r.stage}; worktree removed, branch kept, ticket back to todo` };
+  log(`Aborted ${id} at stage ${r.stage}; worktree removed if clean, branch ${r.branch} kept`);
+  return { outcome: "aborted", ticketId: id, branch: r.branch, summary: `aborted at stage ${r.stage}; worktree removed if clean (a dirty one is left in place), branch kept, ticket back to todo` };
 }
 
 // ── Entry: parse args verb and dispatch ───────────────────────────────────────

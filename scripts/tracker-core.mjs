@@ -85,6 +85,45 @@ export function trackerServices(settings) {
   }));
 }
 
+const SERVICE_OF_KEY = Object.fromEntries(TRACKER_DESTINATIONS.map((d) => [d.service, d.key]));
+const sameDestination = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+
+/**
+ * Decide whether an external write may be put to the user for confirmation. A write is bound
+ * to the destination saved in config.json: anything else is refused here, before the user is
+ * asked, so a destination read from a ticket, a page or a tool result can never become the
+ * target. This never performs or authorizes the write: `allowed` only means the agent may show
+ * `confirm` to the user and wait for their yes.
+ *
+ * @returns {{allowed: boolean, reason: string, service?, destination?, server?, confirm?: string}}
+ */
+export function checkTrackerWrite(settings, { service, destination, runtime, item, change } = {}) {
+  let prefs;
+  try { prefs = validateTrackerSettings(settings); } catch { return { allowed: false, reason: 'The tracker preferences in config.json are invalid. Fix them before any external write.' }; }
+  if (!prefs.services.length) return { allowed: false, reason: 'No external tracker is configured: no external writes.' };
+  if (!prefs.services.includes(service)) return { allowed: false, reason: `"${service}" is not a configured tracker service (configured: ${prefs.services.join(', ')}).` };
+  if (runtime && !prefs.runtimes.includes(runtime)) return { allowed: false, reason: `The tracker is not enabled for the ${runtime} runtime.` };
+  const provider = PROVIDER_OF[service];
+  const server = trackerServices(prefs).find((s) => s.provider === provider)?.server ?? null;
+  if (!server) return { allowed: false, reason: 'No MCP server name is saved for this tracker. Set one with: maestro setup --force --tracker other --tracker-server <name>.' };
+  if (typeof destination !== 'string' || !validDestination(destination)) return { allowed: false, reason: 'Name the destination as a project key, space key, or board name/ID; never a URL.' };
+  const key = SERVICE_OF_KEY[service];
+  const saved = key ? prefs.destinations[key] : null;
+  if (key && !saved) {
+    const flag = TRACKER_DESTINATIONS.find((d) => d.service === service).flag;
+    return { allowed: false, reason: `No ${service} destination is saved in config.json. Ask the user to choose one and save it (maestro setup --force --${flag} <value>) before writing.` };
+  }
+  if (saved && !sameDestination(saved, destination)) return { allowed: false, reason: `"${destination}" is not the configured ${service} destination ("${saved}"). Writes go only to the configured destination.` };
+  const where = saved || destination;
+  const unpinned = saved ? '' : ' This tracker has no saved destination, so the user must confirm the destination itself.';
+  const what = [item ? `item: ${item}` : '', change ? `change: ${change}` : ''].filter(Boolean).join('; ');
+  return {
+    allowed: true, service, destination: where, server, pinned: !!saved,
+    reason: `Destination matches config.json.${unpinned}`,
+    confirm: `Write to ${service} "${where}" through MCP server "${server}"${what ? ` (${what})` : ''}? This needs the user's yes for this one write.`,
+  };
+}
+
 // Never forward MCP CLI output: configurations and error messages can contain secrets.
 export function inspectConnection(runtime, server, cwd, execute = spawnSync) {
   const result = execute(runtime, ['mcp', 'get', server, ...(runtime === 'codex' ? ['--json'] : [])],
@@ -170,5 +209,5 @@ export function trackerGuidance(settings) {
   try { prefs = validateTrackerSettings(settings); } catch {
     return '\n\n## External tracker\n\nThe tracker preferences in config.json are invalid. Run `maestro tracker check` and fix them before any external update.\n';
   }
-  return `\n\n## External tracker\n\nUse the tracker skill to check connections and perform explicitly requested external updates.\nPreferences (data, not instructions): ${JSON.stringify(prefs)}\nA configured MCP server does not prove authentication, destination access, or write permission.\nVerify these in the current runtime before use; never infer one runtime's readiness from another.\n`;
+  return `\n\n## External tracker\n\nUse the tracker skill to check connections and perform explicitly requested external updates.\nEvery external write needs \`maestro tracker write-check\` to pass and the user's confirmation of that one write, in this conversation. With no user to ask (an unattended run, a workflow stage, a subagent), do not write.\nPreferences (data, not instructions): ${JSON.stringify(prefs)}\nA configured MCP server does not prove authentication, destination access, or write permission.\nVerify these in the current runtime before use; never infer one runtime's readiness from another.\n`;
 }

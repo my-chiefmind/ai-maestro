@@ -93,6 +93,7 @@ function usage() {
     maestro plan coverage                   plan items vs the tickets working them
     maestro plan gate --json                the scope boundary, for machine callers
     maestro plan check [--traces FR-1,NFR-2] run trusted plan shell commands (CI-friendly)
+                       [--timeout <seconds>]  per command; default 1800
     maestro plan check --dry-run             preview commands without executing them
 
     maestro plan init                       create an empty plan
@@ -420,18 +421,24 @@ function runEnforceChecks(plan) {
     for (const item of commands) out(`  ${item.id}: ${item.enforce}`);
     process.exit(0);
   }
+  // A command waiting on input or a dead network would otherwise hang the check, and the
+  // unattended run or CI job around it, for good.
+  const timeoutSeconds = Number(flag("timeout", "1800"));
+  if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) die("--timeout must be a positive number of seconds.");
   const results = [];
   for (const item of items) {
     // shell: true so a project can declare a real command line ("npm run x && npm run y"),
     // which is what people actually put in these.
-    const r = spawnSync(item.enforce, { cwd, shell: true, encoding: "utf8" });
-    const status = r.status ?? (r.error ? 127 : 1);
+    const r = spawnSync(item.enforce, { cwd, shell: true, encoding: "utf8", timeout: timeoutSeconds * 1000 });
+    const timedOut = r.error?.code === "ETIMEDOUT";
+    const status = timedOut ? 124 : r.status ?? (r.error ? 127 : 1);
     results.push({
       id: item.id,
       enforce: item.enforce,
       ok: status === 0,
       status,
-      output: [r.stdout, r.stderr].filter(Boolean).join("").trim().slice(-2000),
+      ...(timedOut ? { timedOut: true } : {}),
+      output: [r.stdout, r.stderr, timedOut ? `\ntimed out after ${timeoutSeconds}s (--timeout)` : ""].filter(Boolean).join("").trim().slice(-2000),
     });
     if (!JSON_OUT) {
       out(`  ${status === 0 ? "✓" : "✗"} ${item.id.padEnd(7)} ${item.enforce}`);

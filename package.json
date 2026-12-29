@@ -1,6 +1,6 @@
 {
   "name": "@mychiefmind/ai-maestro",
-  "version": "0.6.20",
+  "version": "0.6.21",
   "description": "Conduct a roster of AI coding agents against a work board.",
   "type": "module",
   "license": "MIT",
@@ -13,6 +13,7 @@
   "exports": {
     "./board": "./scripts/board-api.mjs",
     "./plan": "./scripts/plan-api.mjs",
+    "./plan-core": "./scripts/plan-core-public.mjs",
     "./spec": "./scripts/spec-api.mjs",
     "./registry": "./scripts/registry-api.mjs",
     "./usage": "./scripts/usage-api.mjs",
@@ -60,7 +61,7 @@
     "sync": "node render/sync.mjs --project .",
     "swarm": "node scripts/swarm-config.mjs",
     "dev": "npm run board",
-    "board": "npx --yes @mychiefmind/ai-maestro-web-ui"
+    "board": "npx --yes @mychiefmind/ai-maestro-web-ui@0.1"
   },
   "keywords": [
     "ai-agents",

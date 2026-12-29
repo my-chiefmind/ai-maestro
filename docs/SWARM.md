@@ -42,6 +42,15 @@ directory, so every worktree sees it and no commit contains it.
   no pid is stale after an hour. A lock whose holder is still running is never broken.
 - A merge script can hold the lock in its own process instead: `acquireMergeLock`,
   `releaseMergeLock` and `withMergeLock` from `scripts/swarm-core.mjs`.
+- `maestro land` takes the lock itself for the length of one merge. `maestro run --auto-merge`
+  and the orchestrator Workflow both merge through it, so they queue behind each other and
+  behind the swarm coordinator. A coordinator that already holds the lock passes
+  `--lock-holder <id>`.
+
+The lock's scope is one checkout and its worktrees on one machine. It does not order merges
+from another clone or another host. There the git host is the authority: protect the default
+branch and require the checks you rely on. `maestro land` never forces a push or a merge, so a
+merge the host rejects is reported as `"conflict"` and the ticket stays open.
 
 `autoMerge` records intent. `maestro swarm status --json` reports `effectiveAutoMerge: true` only
 when `autoMerge` is on and the checkout has the lock (any git checkout does), and reports the lock

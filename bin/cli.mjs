@@ -172,7 +172,9 @@ function writeVendorPackageJson(dest) {
       lanes: "node scripts/lane-plan.mjs",
       swarm: "node scripts/swarm-config.mjs",
       update: "npx @mychiefmind/ai-maestro@latest update --kit .",
-      board: "cd .. && npx --yes @mychiefmind/ai-maestro-web-ui",
+      // Pinned to the dashboard line this kit's exports were checked against: an unpinned npx runs
+      // whatever is newest (or whatever is cached), which is neither repeatable nor reviewed.
+      board: "cd .. && npx --yes @mychiefmind/ai-maestro-web-ui@0.1",
     },
   };
   writeFileSync(join(dest, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
@@ -1601,7 +1603,11 @@ ${merge.conflicts.map((f) => `     ${kitRel}/${f}`).join("\n")}
   const boardData = join(kit, "board", "data.json");
   if (existsSync(boardData)) {
     console.log("\n→ Checking the board…");
-    run("scripts/validate-board.mjs", [boardData, "--agents", join(kit, "agents")], kit);
+    // The update stays pending on a failed check, so a re-run after fixing the board re-checks it.
+    if (run("scripts/validate-board.mjs", [boardData, "--agents", join(kit, "agents")], kit) !== 0) {
+      console.error(`✗ ${kitRel}/ now holds the v${target} files, but the board check failed. Fix the errors above, then re-run this update to finish.`);
+      process.exit(1);
+    }
   }
 
   rmSync(pendingPath, { force: true });
@@ -1684,6 +1690,10 @@ function help() {
               it does not install a daemon or bypass the harness concurrency limit. The
               rendered swarm skill runs the supervised wave loop. 'lock'/'unlock' take and
               release the exclusive merge lock: one merge at a time across every worktree.
+  land        Merge one branch through the kit's single merge path — --branch <b> --strategy pr|local-push
+              Takes the merge lock, merges with fixed commands, and reports "merged" only when
+              the commit is on the remote base. 'maestro run --auto-merge' and the orchestrator
+              both land through it. Run 'maestro land --help' for the options.
   merge-driver  Merge board data.json/archive.json by ticket id in git — install | status | uninstall
               Opt-in. Registers a git merge driver in this clone and .gitattributes lines, so
               two branches that change different tickets merge without conflicts.
@@ -1886,6 +1896,7 @@ async function dispatch(command, args) {
     case "spec": process.exit(run("scripts/spec-write.mjs", args)); break;
     case "delivery": process.exit(run("scripts/delivery-write.mjs", args)); break;
     case "run": process.exit(run("scripts/run-ticket.mjs", args)); break;
+    case "land": process.exit(run("scripts/land.mjs", args)); break;
     case "lanes": process.exit(run("scripts/lane-plan.mjs", args)); break;
     case "swarm": process.exit(run("scripts/swarm-config.mjs", args)); break;
     case "status": process.exit(run("scripts/status-write.mjs", args)); break;
