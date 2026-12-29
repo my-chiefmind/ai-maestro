@@ -272,8 +272,12 @@ if (op === "read") {
   try {
     const { data, archive, summary, version, archiveVersion, errors, warnings, localStatus } =
       readBoard({ dataPath, archivePath, ...(flag("config") ? { configPath: resolve(flag("config")) } : {}) });
-    if (JSON_OUT) process.stdout.write(JSON.stringify({ ok: true, data, archive, summary, version, archiveVersion, errors, warnings, localStatus: localStatus ?? null }) + "\n");
-    else process.stdout.write(JSON.stringify({ data, archive }, null, 2) + "\n");
+    const output = JSON_OUT
+      ? JSON.stringify({ ok: true, data, archive, summary, version, archiveVersion, errors, warnings, localStatus: localStatus ?? null }) + "\n"
+      : JSON.stringify({ data, archive }, null, 2) + "\n";
+    // Piped stdout is asynchronous. A large archive can fill the pipe; exiting before
+    // the write callback silently truncates the canonical report. Wait for delivery.
+    await new Promise((resolve, reject) => process.stdout.write(output, error => error ? reject(error) : resolve()));
     process.exit(0);
   } catch (error) {
     die(error.message, error.code === "EBOARDLOCK" ? 2 : 1);
